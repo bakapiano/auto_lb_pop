@@ -339,8 +339,8 @@ async function handleCommand(action, params) {
                   if (window.LWL && typeof window.LWL.req === "function") {
                     const ctx = window.LWL.req("VSS/Platform/Context");
                     const fps = window.LWL.req("VSS/Platform/FPS");
-                    if (ctx && typeof ctx.getPageContext === "function" && fps && typeof fps.FastPageSwitch === "function") {
-                      fps.FastPageSwitch(ctx.getPageContext(), relPath, true);
+                    if (ctx && typeof ctx.getService === "function" && fps && typeof fps.FastPageSwitch === "function") {
+                      fps.FastPageSwitch(ctx, relPath, true);
                       return { method: "ado_fps_spa", ok: true };
                     }
                   }
