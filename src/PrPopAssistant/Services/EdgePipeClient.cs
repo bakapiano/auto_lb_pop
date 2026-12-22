@@ -297,14 +297,16 @@ public sealed class EdgePipeClient : IDisposable
 
         if (root.TryGetProperty("result", out JsonElement resEl) && resEl.ValueKind == JsonValueKind.Object)
         {
-            bool popOk = resEl.TryGetProperty("popRes", out JsonElement prEl)
+            bool hasPopObj = resEl.TryGetProperty("popRes", out JsonElement prEl)
+                && prEl.ValueKind == JsonValueKind.Object;
+            bool popOk = hasPopObj
                 && prEl.TryGetProperty("ok", out JsonElement prOk)
                 && prOk.ValueKind == JsonValueKind.True;
             if (!popOk)
             {
-                string reason = prEl.ValueKind == JsonValueKind.Object && prEl.TryGetProperty("reason", out JsonElement rEl)
+                string reason = hasPopObj && prEl.TryGetProperty("reason", out JsonElement rEl)
                     ? (rEl.GetString() ?? "未找到 Proof of presence 按钮")
-                    : "未能展开 Torus 菜单";
+                    : "页面跳转中或未能展开 Torus 菜单（popRes 为空）";
                 return new PopOutcome { Succeeded = false, Message = reason };
             }
 

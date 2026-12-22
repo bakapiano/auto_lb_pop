@@ -107,9 +107,10 @@ async function resolveTab(params) {
   return tabs[0];
 }
 
-function waitForTabComplete(tabId, timeoutMs) {
+function waitForTabComplete(tabId, timeoutMs, expectNotUrl) {
   return new Promise((resolve) => {
     let done = false;
+    let sawLoading = false;
     const finish = (timedOut) => {
       if (done) return;
       done = true;
@@ -117,12 +118,20 @@ function waitForTabComplete(tabId, timeoutMs) {
       clearTimeout(timer);
       resolve({ timedOut });
     };
-    const onUpdated = (id, info) => {
-      if (id === tabId && info.status === "complete") finish(false);
+    const onUpdated = (id, info, tab) => {
+      if (id !== tabId) return;
+      if (info.status === "loading") sawLoading = true;
+      if (info.status === "complete") {
+        if (!expectNotUrl || sawLoading || (tab && tab.url && tab.url !== expectNotUrl)) {
+          finish(false);
+        }
+      }
     };
     chrome.tabs.onUpdated.addListener(onUpdated);
     const timer = setTimeout(() => finish(true), timeoutMs || 25000);
-    chrome.tabs.get(tabId).then(t => { if (t && t.status === "complete") finish(false); }).catch(() => {});
+    if (!expectNotUrl) {
+      chrome.tabs.get(tabId).then(t => { if (t && t.status === "complete") finish(false); }).catch(() => {});
+    }
   });
 }
 
@@ -282,25 +291,42 @@ async function handleCommand(action, params) {
       return { tabId: tab.id, url: tab.url || "", clickResult };
     }
     case "pop_torus": {
-      const targetUrl = params.url ? String(params.url) : "";
+      let targetUrl = params.url ? String(params.url) : "";
       let targetOrigin = "";
       let targetPath = "";
       let targetPrId = "";
-      if (targetUrl) {
+      const parseTarget = (u) => {
+        targetOrigin = "";
+        targetPath = "";
+        targetPrId = "";
+        if (!u) return;
         try {
-          const parsed = new URL(targetUrl);
+          const parsed = new URL(u);
           targetOrigin = parsed.origin.toLowerCase();
           targetPath = parsed.pathname + parsed.search + parsed.hash;
           const m = parsed.pathname.match(/\/pullrequest\/(\d+)/i);
           if (m) targetPrId = m[1];
         } catch {}
-      }
+      };
+      parseTarget(targetUrl);
 
       let tab = null;
       if (params.tabId || params.urlContains) {
         tab = await resolveTab(params);
       } else {
         const all = await chrome.tabs.query({});
+        // If target is https://dev.azure.com/<org>/<rest> and an existing tab is on https://<org>.visualstudio.com,
+        // rewrite to the open tab's origin so we avoid cross-origin redirect bounces and keep same-origin FPS SPA.
+        if (targetUrl && targetOrigin === "https://dev.azure.com") {
+          const mOrg = targetPath.match(/^\/([^/]+)(\/.*)$/);
+          if (mOrg) {
+            const legacyOrigin = `https://${mOrg[1].toLowerCase()}.visualstudio.com`;
+            if (all.some(t => (t.url || "").toLowerCase().startsWith(legacyOrigin))) {
+              targetUrl = legacyOrigin + mOrg[2];
+              parseTarget(targetUrl);
+            }
+          }
+        }
         const sameOrigin = (t) => targetOrigin && (t.url || "").toLowerCase().startsWith(targetOrigin);
         const isAdo = (t) => {
           const u = (t.url || "").toLowerCase();
@@ -379,18 +405,21 @@ async function handleCommand(action, params) {
             }
             if (!moved) {
               navMode = "tabs_update_fallback";
+              const waitP = waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000), curUrl);
               await chrome.tabs.update(tab.id, { url: targetUrl, active: true });
-              await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+              await waitP;
             }
           } catch {
             navMode = "tabs_update_fallback";
+            const waitP = waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000), curUrl);
             await chrome.tabs.update(tab.id, { url: targetUrl, active: true });
-            await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+            await waitP;
           }
         } else {
           navMode = "tabs_update";
+          const waitP = waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000), curUrl);
           await chrome.tabs.update(tab.id, { url: targetUrl, active: true });
-          await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+          await waitP;
         }
       }
 
@@ -399,52 +428,60 @@ async function handleCommand(action, params) {
       }
 
       const beforeTabs = new Set((await chrome.tabs.query({})).map(t => t.id));
-      const exec = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        world: "MAIN",
-        args: [Number(params.waitMs || 15000), targetPrId],
-        func: async (timeout, expectedPrId) => {
-          const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
-          const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-          const deadline = Date.now() + timeout;
-          let btn = null;
-          while (Date.now() <= deadline) {
-            if (expectedPrId && !location.pathname.toLowerCase().includes(`/pullrequest/${expectedPrId}`)) {
-              await sleep(200);
-              continue;
+      const runPopClick = async () => {
+        const exec = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: "MAIN",
+          args: [Number(params.waitMs || 15000), targetPrId],
+          func: async (timeout, expectedPrId) => {
+            const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+            const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+            const deadline = Date.now() + timeout;
+            let btn = null;
+            while (Date.now() <= deadline) {
+              if (expectedPrId && !location.pathname.toLowerCase().includes(`/pullrequest/${expectedPrId}`)) {
+                await sleep(200);
+                continue;
+              }
+              btn = Array.from(document.querySelectorAll("button")).find(b => norm(b.innerText) === "proof of presence");
+              if (btn) break;
+              await sleep(250);
             }
-            btn = Array.from(document.querySelectorAll("button")).find(b => norm(b.innerText) === "proof of presence");
-            if (btn) break;
-            await sleep(250);
+            if (!btn) return { ok: false, step: "find_pop_button", reason: "Proof of presence button not found (maybe already verified or no PoP required)" };
+
+            const beforeExp = btn.getAttribute("aria-expanded");
+            btn.scrollIntoView({ block: "center" });
+            if (beforeExp !== "true") btn.click();
+
+            let torus = null;
+            const menuDeadline = Date.now() + 5000;
+            while (Date.now() <= menuDeadline) {
+              const rows = Array.from(document.querySelectorAll("#__bolt-pop-tenants-menu tr[role='menuitem'], [role='menuitem']"));
+              torus = rows.find(r => norm(r.innerText) === "torus");
+              if (torus) break;
+              await sleep(150);
+            }
+            if (!torus) return { ok: false, step: "find_torus_item", beforeExp };
+
+            const inner = torus.querySelector("span, div, td") || torus;
+            const r = inner.getBoundingClientRect();
+            const o = { bubbles: true, cancelable: true, view: window, clientX: r.left + 10, clientY: r.top + 10, button: 0 };
+            torus.focus();
+            inner.dispatchEvent(new MouseEvent("mousedown", o));
+            inner.dispatchEvent(new MouseEvent("mouseup", o));
+            inner.click();
+            return { ok: true, clickedTorus: true, torusId: torus.id };
           }
-          if (!btn) return { ok: false, step: "find_pop_button", reason: "Proof of presence button not found (maybe already verified or no PoP required)" };
+        });
+        return exec && exec[0] ? exec[0].result : null;
+      };
 
-          const beforeExp = btn.getAttribute("aria-expanded");
-          btn.scrollIntoView({ block: "center" });
-          if (beforeExp !== "true") btn.click();
-
-          let torus = null;
-          const menuDeadline = Date.now() + 5000;
-          while (Date.now() <= menuDeadline) {
-            const rows = Array.from(document.querySelectorAll("#__bolt-pop-tenants-menu tr[role='menuitem'], [role='menuitem']"));
-            torus = rows.find(r => norm(r.innerText) === "torus");
-            if (torus) break;
-            await sleep(150);
-          }
-          if (!torus) return { ok: false, step: "find_torus_item", beforeExp };
-
-          const inner = torus.querySelector("span, div, td") || torus;
-          const r = inner.getBoundingClientRect();
-          const o = { bubbles: true, cancelable: true, view: window, clientX: r.left + 10, clientY: r.top + 10, button: 0 };
-          torus.focus();
-          inner.dispatchEvent(new MouseEvent("mousedown", o));
-          inner.dispatchEvent(new MouseEvent("mouseup", o));
-          inner.click();
-          return { ok: true, clickedTorus: true, torusId: torus.id };
-        }
-      });
-
-      const popRes = exec && exec[0] ? exec[0].result : null;
+      let popRes = await runPopClick();
+      if (!popRes) {
+        await waitForTabComplete(tab.id, 15000);
+        await new Promise(r => setTimeout(r, 800));
+        popRes = await runPopClick();
+      }
       if (!popRes || !popRes.ok) return { tabId: tab.id, navMode, url: targetUrl || tab.url, popRes };
 
       const defaultAcc = (self.EDGEPIPE_CONFIG && self.EDGEPIPE_CONFIG.defaultAccountEmail) || "";
