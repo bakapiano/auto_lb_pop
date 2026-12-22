@@ -328,48 +328,54 @@ async function handleCommand(action, params) {
         if (targetOrigin && curOrigin === targetOrigin && targetPath) {
           navMode = "spa_attempt";
           try {
+            const marker = Date.now();
             const spaExec = await chrome.scripting.executeScript({
               target: { tabId: tab.id },
               world: "MAIN",
-              args: [targetPath, targetUrl],
-              func: (relPath, fullUrl) => {
-                window.__edgepipeSpaToken = (window.__edgepipeSpaToken || 0) + 1;
-                const beforeHref = location.href;
-                const host = document.querySelector(".bolt-page, .region-content, main, #root") || document.body;
-                const a = document.createElement("a");
-                a.href = relPath;
-                a.style.position = "fixed";
-                a.style.opacity = "0";
-                a.style.pointerEvents = "none";
-                host.appendChild(a);
-                a.click();
-                setTimeout(() => { try { a.remove(); } catch {} }, 50);
-                return { beforeHref, afterImmediateHref: location.href, fullUrl };
+              args: [targetPath, targetUrl, marker],
+              func: (relPath, fullUrl, mk) => {
+                window.__edgepipeSpaMarker = mk;
+                try {
+                  if (window.LWL && typeof window.LWL.req === "function") {
+                    const ctx = window.LWL.req("VSS/Platform/Context");
+                    const fps = window.LWL.req("VSS/Platform/FPS");
+                    if (ctx && typeof ctx.getPageContext === "function" && fps && typeof fps.FastPageSwitch === "function") {
+                      fps.FastPageSwitch(ctx.getPageContext(), relPath, true);
+                      return { method: "ado_fps_spa", ok: true };
+                    }
+                  }
+                } catch (e) {
+                  return { method: "ado_fps_error", ok: false, error: String(e) };
+                }
+                return { method: "no_fps", ok: false };
               }
             });
             const spaRes = spaExec && spaExec[0] ? spaExec[0].result : null;
-            const navDeadline = Date.now() + 2500;
             let moved = false;
-            while (Date.now() <= navDeadline) {
-              const tNow = await chrome.tabs.get(tab.id);
-              const uNow = (tNow.url || "").toLowerCase();
-              if ((targetPrId && uNow.includes(`/pullrequest/${targetPrId}`)) || (tNow.url && tNow.url !== curUrl)) {
-                moved = true;
-                if (tNow.status !== "complete") {
-                  navMode = "same_tab_link_reload";
-                  await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
-                } else {
-                  navMode = spaRes && spaRes.afterImmediateHref !== spaRes.beforeHref ? "spa_instant" : "spa_async";
+            if (spaRes && spaRes.ok) {
+              const navDeadline = Date.now() + 8000;
+              while (Date.now() <= navDeadline) {
+                const tNow = await chrome.tabs.get(tab.id);
+                const uNow = (tNow.url || "").toLowerCase();
+                if ((targetPrId && uNow.includes(`/pullrequest/${targetPrId}`)) || (tNow.url && tNow.url !== curUrl)) {
+                  moved = true;
+                  if (tNow.status !== "complete") {
+                    navMode = "ado_fps_reload";
+                    await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+                  } else {
+                    const chk = await chrome.scripting.executeScript({
+                      target: { tabId: tab.id },
+                      world: "MAIN",
+                      args: [marker],
+                      func: (mk) => window.__edgepipeSpaMarker === mk
+                    });
+                    const intact = Boolean(chk && chk[0] && chk[0].result);
+                    navMode = intact ? "ado_fps_spa" : "ado_fps_reload";
+                  }
+                  break;
                 }
-                break;
+                await new Promise(r => setTimeout(r, 150));
               }
-              if (tNow.status === "loading") {
-                navMode = "same_tab_link_reload";
-                await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
-                moved = true;
-                break;
-              }
-              await new Promise(r => setTimeout(r, 120));
             }
             if (!moved) {
               navMode = "tabs_update_fallback";
@@ -388,8 +394,8 @@ async function handleCommand(action, params) {
         }
       }
 
-      if (navMode === "spa_instant" || navMode === "spa_async") {
-        await new Promise(r => setTimeout(r, 600));
+      if (navMode === "ado_fps_spa") {
+        await new Promise(r => setTimeout(r, 700));
       }
 
       const beforeTabs = new Set((await chrome.tabs.query({})).map(t => t.id));
