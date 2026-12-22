@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "storageAccountName": {
+      "value": "stprpop00001"
+    },
+    "queueName": {
+      "value": "pop-requests"
+    },
+    "workflowName": {
+      "value": "la-pr-pop-listener"
+    },
+    "teamsConnectionName": {
+      "value": "conn-regionalvote-teams"
+    },
+    "createTeamsConnection": {
+      "value": false
+    },
+    "chatIds": {
+      "value": [
+        "19:example-chat-id@thread.v2"
+      ]
+    },
+    "adoOrg": {
+      "value": "your-ado-org"
+    },
+    "adoProject": {
+      "value": "Your Project"
+    },
+    "ownerAadObjectId": {
+      "value": "00000000-0000-0000-0000-000000000000"
+    },
+    "workflowState": {
+      "value": "Enabled"
+    }
+  }
+}

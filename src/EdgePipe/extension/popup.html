@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { font-family: "Segoe UI", sans-serif; width: 250px; margin: 12px; color: #1f2328; }
+    .row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #cf222e; }
+    .dot.on { background: #1a7f37; }
+    .meta { font-size: 12px; color: #57606a; margin-bottom: 10px; word-break: break-all; }
+    button { padding: 6px 10px; border-radius: 6px; border: 1px solid #d0d7de; background: #fff; cursor: pointer; margin-right: 6px; }
+    button.primary { background: #0969da; color: #fff; border-color: #0969da; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <span id="dot" class="dot"></span>
+    <strong id="status">Checking...</strong>
+  </div>
+  <div id="meta" class="meta"></div>
+  <div>
+    <button id="reconnect" class="primary">连接 / 重连</button>
+    <button id="disconnect">断开</button>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

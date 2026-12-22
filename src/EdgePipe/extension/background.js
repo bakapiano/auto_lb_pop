@@ -1,0 +1,469 @@
+importScripts("config.js");
+
+let ws = null;
+let enabled = true;
+let connected = false;
+let lastStatus = "Disconnected";
+let heartbeatTimer = null;
+let reconnectTimer = null;
+
+function setBadge(ok) {
+  chrome.action.setBadgeText({ text: ok ? "ON" : "OFF" });
+  chrome.action.setBadgeBackgroundColor({ color: ok ? "#1a7f37" : "#cf222e" });
+}
+
+function clearTimers() {
+  if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+}
+
+function scheduleReconnect(delayMs) {
+  if (!enabled || reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, delayMs);
+}
+
+function connect() {
+  if (!enabled) return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+
+  const cfg = self.EDGEPIPE_CONFIG;
+  const url = `${cfg.wsUrl}?token=${encodeURIComponent(cfg.token)}&extId=${encodeURIComponent(chrome.runtime.id)}`;
+  lastStatus = "Connecting...";
+  try {
+    ws = new WebSocket(url);
+  } catch (e) {
+    lastStatus = "Error: " + String(e);
+    setBadge(false);
+    scheduleReconnect(5000);
+    return;
+  }
+
+  ws.onopen = () => {
+    connected = true;
+    lastStatus = "Connected";
+    setBadge(true);
+    clearTimers();
+    ws.send(JSON.stringify({ type: "hello", extId: chrome.runtime.id }));
+    heartbeatTimer = setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+      }
+    }, 20000);
+  };
+
+  ws.onmessage = async (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg.type === "pong") return;
+    if (!msg.id || !msg.action) return;
+
+    try {
+      const result = await handleCommand(msg.action, msg.params || {});
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ id: msg.id, ok: true, result }));
+      }
+    } catch (err) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ id: msg.id, ok: false, error: String(err && err.message ? err.message : err) }));
+      }
+    }
+  };
+
+  ws.onerror = () => { lastStatus = "Bridge unreachable"; };
+  ws.onclose = () => {
+    connected = false;
+    ws = null;
+    clearTimers();
+    setBadge(false);
+    lastStatus = enabled ? "Disconnected (retrying)" : "Paused";
+    if (enabled) scheduleReconnect(5000);
+  };
+}
+
+function disconnect() {
+  enabled = false;
+  clearTimers();
+  if (ws) { try { ws.close(); } catch {} ws = null; }
+  connected = false;
+  lastStatus = "Paused";
+  setBadge(false);
+}
+
+async function resolveTab(params) {
+  if (params.tabId) return await chrome.tabs.get(Number(params.tabId));
+  if (params.urlContains) {
+    const all = await chrome.tabs.query({});
+    const needle = String(params.urlContains).toLowerCase();
+    const match = all.find(t => (t.url || "").toLowerCase().includes(needle));
+    if (match) return match;
+  }
+  let tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!tabs.length) tabs = await chrome.tabs.query({ active: true });
+  if (!tabs.length) throw new Error("No active Edge tab found.");
+  return tabs[0];
+}
+
+function waitForTabComplete(tabId, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (timedOut) => {
+      if (done) return;
+      done = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      clearTimeout(timer);
+      resolve({ timedOut });
+    };
+    const onUpdated = (id, info) => {
+      if (id === tabId && info.status === "complete") finish(false);
+    };
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    const timer = setTimeout(() => finish(true), timeoutMs || 25000);
+    chrome.tabs.get(tabId).then(t => { if (t && t.status === "complete") finish(false); }).catch(() => {});
+  });
+}
+
+async function clickInTab(tabId, selector, text, waitMs) {
+  const exec = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    world: "MAIN",
+    args: [selector || "", text || "", Number(waitMs || 10000)],
+    func: async (sel, txt, timeout) => {
+      const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+      const targetText = norm(txt);
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      const labelOf = (el) => norm(el.innerText || el.textContent || el.getAttribute("aria-label") || el.getAttribute("title") || "");
+      const findTarget = () => {
+        if (sel) {
+          const matches = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+          if (!targetText) return matches[0] || null;
+          return matches.find(el => labelOf(el) === targetText)
+            || matches.find(el => labelOf(el).includes(targetText))
+            || null;
+        }
+        if (targetText) {
+          const tiers = [
+            "button, [role='button'], input[type='button'], input[type='submit']",
+            "a, [role='menuitem'], [role='option']",
+            "span, div"
+          ];
+          for (const tier of tiers) {
+            const list = Array.from(document.querySelectorAll(tier)).filter(isVisible);
+            const exact = list.find(el => labelOf(el) === targetText);
+            if (exact) return exact;
+            const partial = list.find(el => {
+              const l = labelOf(el);
+              return l.length > 0 && l.length <= 80 && l.includes(targetText);
+            });
+            if (partial) return partial;
+          }
+        }
+        return null;
+      };
+
+      const deadline = Date.now() + timeout;
+      while (Date.now() <= deadline) {
+        const el = findTarget();
+        if (el) {
+          el.scrollIntoView({ block: "center", inline: "center" });
+          const rect = el.getBoundingClientRect();
+          const cx = rect.left + rect.width / 2;
+          const cy = rect.top + rect.height / 2;
+          const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+          try { el.focus(); } catch {}
+          try { el.dispatchEvent(new PointerEvent("pointerdown", opts)); } catch {}
+          try { el.dispatchEvent(new MouseEvent("mousedown", opts)); } catch {}
+          try { el.dispatchEvent(new PointerEvent("pointerup", { ...opts, buttons: 0 })); } catch {}
+          try { el.dispatchEvent(new MouseEvent("mouseup", { ...opts, buttons: 0 })); } catch {}
+          el.click();
+          return {
+            clicked: true,
+            frameUrl: location.href,
+            tag: el.tagName,
+            disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
+            ariaExpanded: el.getAttribute("aria-expanded"),
+            text: (el.innerText || el.getAttribute("aria-label") || el.getAttribute("title") || "").trim().slice(0, 120),
+            outerHtml: (el.outerHTML || "").slice(0, 400)
+          };
+        }
+        await new Promise(r => setTimeout(r, 250));
+      }
+      return { clicked: false, frameUrl: location.href, reason: "Element not found within timeout" };
+    }
+  });
+  const hit = (exec || []).map(r => r.result).find(r => r && r.clicked);
+  if (hit) return hit;
+  return exec && exec[0] ? exec[0].result : { clicked: false, reason: "No script result" };
+}
+
+async function inspectInTab(tabId, text, selector) {
+  const exec = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    world: "MAIN",
+    args: [selector || "", text || ""],
+    func: (sel, txt) => {
+      const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+      const needle = norm(txt);
+      const q = sel || "button, a, [role='button'], [role='menuitem'], [role='dialog']";
+      const items = Array.from(document.querySelectorAll(q))
+        .filter(el => !needle || norm(el.innerText || el.textContent || el.getAttribute("aria-label") || el.getAttribute("title") || "").includes(needle))
+        .slice(0, 15)
+        .map(el => ({
+          tag: el.tagName,
+          id: el.id || "",
+          cls: (el.className || "").toString().slice(0, 120),
+          disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
+          ariaExpanded: el.getAttribute("aria-expanded"),
+          ariaControls: el.getAttribute("aria-controls"),
+          href: el.getAttribute("href"),
+          text: (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 150),
+          html: (el.outerHTML || "").slice(0, 500)
+        }));
+      const iframes = Array.from(document.querySelectorAll("iframe")).map(f => ({ src: f.src || "", title: f.title || "" }));
+      return { frameUrl: location.href, matches: items, iframes };
+    }
+  });
+  return (exec || []).map(r => r.result).filter(Boolean);
+}
+
+async function handleCommand(action, params) {
+  switch (action) {
+    case "ping":
+      return { pong: true, extId: chrome.runtime.id, ts: Date.now() };
+    case "reload":
+      setTimeout(() => chrome.runtime.reload(), 150);
+      return { reloading: true };
+    case "list_tabs": {
+      const tabs = await chrome.tabs.query({});
+      return tabs.map(t => ({ id: t.id, windowId: t.windowId, active: t.active, title: t.title || "", url: t.url || "" }));
+    }
+    case "close_tab": {
+      const tab = await resolveTab(params);
+      await chrome.tabs.remove(tab.id);
+      return { closed: tab.id };
+    }
+    case "open_tab": {
+      if (!params.url) throw new Error("Missing url");
+      const created = await chrome.tabs.create({ url: params.url, active: params.active !== false });
+      if (params.focus !== false && created.windowId) await chrome.windows.update(created.windowId, { focused: true });
+      return { id: created.id, windowId: created.windowId, url: params.url };
+    }
+    case "navigate": {
+      if (!params.url) throw new Error("Missing url");
+      const tab = await resolveTab(params);
+      await chrome.tabs.update(tab.id, { url: params.url, active: true });
+      if (params.focus !== false && tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
+      const needWait = params.waitComplete !== false || Boolean(params.clickText || params.clickSelector);
+      let loadInfo = null;
+      if (needWait) loadInfo = await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+      let clickResult = null;
+      if (params.clickText || params.clickSelector) {
+        clickResult = await clickInTab(tab.id, params.clickSelector, params.clickText, params.waitMs || 15000);
+      }
+      const updated = await chrome.tabs.get(tab.id);
+      return { tabId: updated.id, title: updated.title || "", url: updated.url || params.url, loadInfo, clickResult };
+    }
+    case "click": {
+      const tab = await resolveTab(params);
+      if (params.focus !== false && tab.windowId) {
+        await chrome.tabs.update(tab.id, { active: true });
+        await chrome.windows.update(tab.windowId, { focused: true });
+      }
+      const clickResult = await clickInTab(tab.id, params.clickSelector || params.selector, params.clickText || params.text, params.waitMs || 10000);
+      return { tabId: tab.id, url: tab.url || "", clickResult };
+    }
+    case "pop_torus": {
+      let tab = null;
+      if (params.tabId || params.urlContains) {
+        tab = await resolveTab(params);
+      } else {
+        // Prefer an existing ADO PR tab or active non-edge:// tab
+        const all = await chrome.tabs.query({});
+        tab = all.find(t => t.active && t.url && !t.url.startsWith("edge://"))
+          || all.find(t => t.url && t.url.includes("visualstudio.com"))
+          || await resolveTab(params);
+      }
+      if (params.url && tab.url !== params.url) {
+        await chrome.tabs.update(tab.id, { url: params.url, active: true });
+        if (params.focus !== false && tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
+        await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+      } else {
+        await chrome.tabs.update(tab.id, { active: true });
+        if (params.focus !== false && tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
+      }
+
+      const beforeTabs = new Set((await chrome.tabs.query({})).map(t => t.id));
+      const exec = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        world: "MAIN",
+        args: [Number(params.waitMs || 15000)],
+        func: async (timeout) => {
+          const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+          const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+          const deadline = Date.now() + timeout;
+          let btn = null;
+          while (Date.now() <= deadline) {
+            btn = Array.from(document.querySelectorAll("button")).find(b => norm(b.innerText) === "proof of presence");
+            if (btn) break;
+            await sleep(250);
+          }
+          if (!btn) return { ok: false, step: "find_pop_button", reason: "Proof of presence button not found (maybe already verified or no PoP required)" };
+
+          const beforeExp = btn.getAttribute("aria-expanded");
+          btn.scrollIntoView({ block: "center" });
+          if (beforeExp !== "true") btn.click();
+
+          let torus = null;
+          const menuDeadline = Date.now() + 5000;
+          while (Date.now() <= menuDeadline) {
+            const rows = Array.from(document.querySelectorAll("#__bolt-pop-tenants-menu tr[role='menuitem'], [role='menuitem']"));
+            torus = rows.find(r => norm(r.innerText) === "torus");
+            if (torus) break;
+            await sleep(150);
+          }
+          if (!torus) return { ok: false, step: "find_torus_item", beforeExp };
+
+          const inner = torus.querySelector("span, div, td") || torus;
+          const r = inner.getBoundingClientRect();
+          const o = { bubbles: true, cancelable: true, view: window, clientX: r.left + 10, clientY: r.top + 10, button: 0 };
+          torus.focus();
+          inner.dispatchEvent(new MouseEvent("mousedown", o));
+          inner.dispatchEvent(new MouseEvent("mouseup", o));
+          inner.click();
+          return { ok: true, clickedTorus: true, torusId: torus.id };
+        }
+      });
+
+      const popRes = exec && exec[0] ? exec[0].result : null;
+      if (!popRes || !popRes.ok) return { tabId: tab.id, url: params.url || tab.url, popRes };
+
+      const defaultAcc = (self.EDGEPIPE_CONFIG && self.EDGEPIPE_CONFIG.defaultAccountEmail) || "";
+      const accountEmail = (params.accountEmail === undefined || params.accountEmail === null)
+        ? defaultAcc
+        : String(params.accountEmail);
+
+      let accountClick = null;
+      let loginTabId = null;
+      if (accountEmail) {
+        const popupDeadline = Date.now() + 10000;
+        while (Date.now() <= popupDeadline) {
+          const curTabs = await chrome.tabs.query({});
+          const hit = curTabs.find(t => !beforeTabs.has(t.id) && (t.url || "").includes("login.microsoftonline.com"))
+            || curTabs.find(t => (t.url || "").includes("login.microsoftonline.com"));
+          if (hit) {
+            loginTabId = hit.id;
+            await waitForTabComplete(hit.id, 10000);
+            if (hit.windowId) await chrome.windows.update(hit.windowId, { focused: true });
+            const sel = `[data-test-id="${accountEmail}"], .table[role="button"]`;
+            accountClick = await clickInTab(hit.id, sel, accountEmail, 6000);
+            break;
+          }
+          await new Promise(r => setTimeout(r, 300));
+        }
+      }
+
+      const updated = await chrome.tabs.get(tab.id);
+      return { tabId: updated.id, title: updated.title || "", url: updated.url || "", popRes, loginTabId, accountClick };
+    }
+    case "hover": {
+      const tab = await resolveTab(params);
+      if (params.focus !== false && tab.windowId) {
+        await chrome.tabs.update(tab.id, { active: true });
+        await chrome.windows.update(tab.windowId, { focused: true });
+      }
+      const exec = await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        world: "MAIN",
+        args: [params.clickSelector || params.selector || "", params.clickText || params.text || ""],
+        func: async (sel, txt) => {
+          const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+          const needle = norm(txt);
+          const q = sel || "button, [role='button'], a, div";
+          const isVis = (el) => {
+            const st = getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0;
+          };
+          const list = Array.from(document.querySelectorAll(q)).filter(isVis);
+          const el = list.find(e => norm(e.innerText || e.getAttribute("aria-label") || "") === needle)
+            || list.find(e => norm(e.innerText || e.getAttribute("aria-label") || "").includes(needle));
+          if (!el) return { hovered: false, frameUrl: location.href };
+          el.scrollIntoView({ block: "center" });
+          const r = el.getBoundingClientRect();
+          const o = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+          el.dispatchEvent(new PointerEvent("pointerover", o));
+          el.dispatchEvent(new PointerEvent("pointerenter", { ...o, bubbles: false }));
+          el.dispatchEvent(new MouseEvent("mouseover", o));
+          el.dispatchEvent(new MouseEvent("mouseenter", { ...o, bubbles: false }));
+          await new Promise(res => setTimeout(res, 600));
+          const menus = Array.from(document.querySelectorAll("[role='menu'], [role='menuitem'], [role='dialog'], .bolt-callout, .bolt-menu, button, a"))
+            .filter(isVis)
+            .map(e => ({ tag: e.tagName, role: e.getAttribute("role"), text: (e.innerText || e.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120), html: (e.outerHTML || "").slice(0, 300) }))
+            .filter(x => /torus|proof|presence|auth|smart|pop|verify/i.test(x.text + " " + x.html))
+            .slice(0, 20);
+          return { hovered: true, tag: el.tagName, text: (el.innerText || "").trim().slice(0, 80), html: (el.outerHTML || "").slice(0, 400), menus };
+        }
+      });
+      return (exec || []).map(r => r.result).filter(Boolean);
+    }
+    case "inspect": {
+      const tab = await resolveTab(params);
+      const frames = await inspectInTab(tab.id, params.clickText || params.text || "", params.clickSelector || params.selector || "");
+      return { tabId: tab.id, url: tab.url || "", frames };
+    }
+    case "get_text": {
+      const tab = await resolveTab(params);
+      const maxChars = Number(params.maxChars || 4000);
+      const exec = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        args: [params.selector || "", maxChars],
+        func: (sel, max) => {
+          const el = sel ? document.querySelector(sel) : document.body;
+          const text = el ? (el.innerText || el.textContent || "") : "";
+          return { title: document.title, url: location.href, text: text.slice(0, max) };
+        }
+      });
+      return exec && exec[0] ? exec[0].result : {};
+    }
+    default:
+      throw new Error("Unknown action: " + action);
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg && msg.type === "get_status") {
+    sendResponse({ enabled, connected, lastStatus, extId: chrome.runtime.id, wsUrl: self.EDGEPIPE_CONFIG.wsUrl });
+    return true;
+  }
+  if (msg && msg.type === "reconnect") {
+    enabled = true;
+    if (ws) { try { ws.close(); } catch {} ws = null; }
+    connect();
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (msg && msg.type === "disconnect") {
+    disconnect();
+    sendResponse({ ok: true });
+    return true;
+  }
+  return false;
+});
+
+chrome.alarms.create("edgepipe-watchdog", { periodInMinutes: 1 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === "edgepipe-watchdog" && enabled && !connected) connect();
+});
+
+chrome.runtime.onInstalled.addListener(() => connect());
+chrome.runtime.onStartup.addListener(() => connect());
+setBadge(false);
+connect();

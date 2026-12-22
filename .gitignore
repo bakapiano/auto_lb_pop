@@ -1,0 +1,20 @@
+# .NET build & publish outputs
+**/bin/
+**/obj/
+**/publish/
+*.exe
+*.dll
+*.pdb
+*.user
+.vs/
+
+# Local runtime secrets, tokens, settings, logs
+src/EdgePipe/token.txt
+src/EdgePipe/extension/config.js
+src/EdgePipe/bridge.log
+settings.json
+audit.jsonl
+*.local.json
+parameters.local.json
+pr-pop-params.json
+*.log
