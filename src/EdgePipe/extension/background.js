@@ -6,6 +6,7 @@ let connected = false;
 let lastStatus = "Disconnected";
 let heartbeatTimer = null;
 let reconnectTimer = null;
+let lastPopTabId = null;
 
 function setBadge(ok) {
   chrome.action.setBadgeText({ text: ok ? "ON" : "OFF" });
@@ -281,36 +282,131 @@ async function handleCommand(action, params) {
       return { tabId: tab.id, url: tab.url || "", clickResult };
     }
     case "pop_torus": {
+      const targetUrl = params.url ? String(params.url) : "";
+      let targetOrigin = "";
+      let targetPath = "";
+      let targetPrId = "";
+      if (targetUrl) {
+        try {
+          const parsed = new URL(targetUrl);
+          targetOrigin = parsed.origin.toLowerCase();
+          targetPath = parsed.pathname + parsed.search + parsed.hash;
+          const m = parsed.pathname.match(/\/pullrequest\/(\d+)/i);
+          if (m) targetPrId = m[1];
+        } catch {}
+      }
+
       let tab = null;
       if (params.tabId || params.urlContains) {
         tab = await resolveTab(params);
       } else {
-        // Prefer an existing ADO PR tab or active non-edge:// tab
         const all = await chrome.tabs.query({});
-        tab = all.find(t => t.active && t.url && !t.url.startsWith("edge://"))
-          || all.find(t => t.url && t.url.includes("visualstudio.com"))
+        const sameOrigin = (t) => targetOrigin && (t.url || "").toLowerCase().startsWith(targetOrigin);
+        const isAdo = (t) => {
+          const u = (t.url || "").toLowerCase();
+          return u.includes("visualstudio.com") || u.includes("dev.azure.com");
+        };
+        tab = (lastPopTabId && all.find(t => t.id === lastPopTabId && (!targetOrigin || sameOrigin(t) || isAdo(t))))
+          || all.find(t => t.active && sameOrigin(t))
+          || all.find(t => sameOrigin(t))
+          || all.find(t => t.active && isAdo(t))
+          || all.find(t => isAdo(t))
+          || all.find(t => t.active && t.url && !t.url.startsWith("edge://"))
           || await resolveTab(params);
       }
-      if (params.url && tab.url !== params.url) {
-        await chrome.tabs.update(tab.id, { url: params.url, active: true });
-        if (params.focus !== false && tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
-        await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
-      } else {
-        await chrome.tabs.update(tab.id, { active: true });
-        if (params.focus !== false && tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
+      lastPopTabId = tab.id;
+
+      await chrome.tabs.update(tab.id, { active: true });
+      if (params.focus !== false && tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
+
+      let navMode = "already_there";
+      const curUrl = tab.url || "";
+      const samePrAlready = targetPrId && curUrl.toLowerCase().includes(`/pullrequest/${targetPrId}`);
+      if (targetUrl && curUrl !== targetUrl && !samePrAlready) {
+        let curOrigin = "";
+        try { curOrigin = new URL(curUrl).origin.toLowerCase(); } catch {}
+        if (targetOrigin && curOrigin === targetOrigin && targetPath) {
+          navMode = "spa_attempt";
+          try {
+            const spaExec = await chrome.scripting.executeScript({
+              target: { tabId: tab.id },
+              world: "MAIN",
+              args: [targetPath, targetUrl],
+              func: (relPath, fullUrl) => {
+                window.__edgepipeSpaToken = (window.__edgepipeSpaToken || 0) + 1;
+                const beforeHref = location.href;
+                const host = document.querySelector(".bolt-page, .region-content, main, #root") || document.body;
+                const a = document.createElement("a");
+                a.href = relPath;
+                a.style.position = "fixed";
+                a.style.opacity = "0";
+                a.style.pointerEvents = "none";
+                host.appendChild(a);
+                a.click();
+                setTimeout(() => { try { a.remove(); } catch {} }, 50);
+                return { beforeHref, afterImmediateHref: location.href, fullUrl };
+              }
+            });
+            const spaRes = spaExec && spaExec[0] ? spaExec[0].result : null;
+            const navDeadline = Date.now() + 2500;
+            let moved = false;
+            while (Date.now() <= navDeadline) {
+              const tNow = await chrome.tabs.get(tab.id);
+              const uNow = (tNow.url || "").toLowerCase();
+              if ((targetPrId && uNow.includes(`/pullrequest/${targetPrId}`)) || (tNow.url && tNow.url !== curUrl)) {
+                moved = true;
+                if (tNow.status !== "complete") {
+                  navMode = "same_tab_link_reload";
+                  await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+                } else {
+                  navMode = spaRes && spaRes.afterImmediateHref !== spaRes.beforeHref ? "spa_instant" : "spa_async";
+                }
+                break;
+              }
+              if (tNow.status === "loading") {
+                navMode = "same_tab_link_reload";
+                await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+                moved = true;
+                break;
+              }
+              await new Promise(r => setTimeout(r, 120));
+            }
+            if (!moved) {
+              navMode = "tabs_update_fallback";
+              await chrome.tabs.update(tab.id, { url: targetUrl, active: true });
+              await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+            }
+          } catch {
+            navMode = "tabs_update_fallback";
+            await chrome.tabs.update(tab.id, { url: targetUrl, active: true });
+            await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+          }
+        } else {
+          navMode = "tabs_update";
+          await chrome.tabs.update(tab.id, { url: targetUrl, active: true });
+          await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+        }
+      }
+
+      if (navMode === "spa_instant" || navMode === "spa_async") {
+        await new Promise(r => setTimeout(r, 600));
       }
 
       const beforeTabs = new Set((await chrome.tabs.query({})).map(t => t.id));
       const exec = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
         world: "MAIN",
-        args: [Number(params.waitMs || 15000)],
-        func: async (timeout) => {
+        args: [Number(params.waitMs || 15000), targetPrId],
+        func: async (timeout, expectedPrId) => {
           const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
           const sleep = (ms) => new Promise(r => setTimeout(r, ms));
           const deadline = Date.now() + timeout;
           let btn = null;
           while (Date.now() <= deadline) {
+            if (expectedPrId && !location.pathname.toLowerCase().includes(`/pullrequest/${expectedPrId}`)) {
+              await sleep(200);
+              continue;
+            }
             btn = Array.from(document.querySelectorAll("button")).find(b => norm(b.innerText) === "proof of presence");
             if (btn) break;
             await sleep(250);
@@ -343,7 +439,7 @@ async function handleCommand(action, params) {
       });
 
       const popRes = exec && exec[0] ? exec[0].result : null;
-      if (!popRes || !popRes.ok) return { tabId: tab.id, url: params.url || tab.url, popRes };
+      if (!popRes || !popRes.ok) return { tabId: tab.id, navMode, url: targetUrl || tab.url, popRes };
 
       const defaultAcc = (self.EDGEPIPE_CONFIG && self.EDGEPIPE_CONFIG.defaultAccountEmail) || "";
       const accountEmail = (params.accountEmail === undefined || params.accountEmail === null)
@@ -371,7 +467,7 @@ async function handleCommand(action, params) {
       }
 
       const updated = await chrome.tabs.get(tab.id);
-      return { tabId: updated.id, title: updated.title || "", url: updated.url || "", popRes, loginTabId, accountClick };
+      return { tabId: updated.id, navMode, title: updated.title || "", url: updated.url || "", popRes, loginTabId, accountClick };
     }
     case "hover": {
       const tab = await resolveTab(params);
