@@ -91,7 +91,7 @@ public static partial class DmsScripts
         $pipeExists = [System.IO.Directory]::GetFiles('\\.\pipe\') -contains '\\.\pipe\TorusProdDmsPipe'
         if (-not $pipeExists) {
             $serverPath = "$env:USERPROFILE\TorusPipe\Start-ProdDmsPipeServer.ps1"
-            $proc = Start-Process -FilePath 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -ArgumentList @('-NoExit', '-ExecutionPolicy', 'RemoteSigned', '-File', $serverPath) -WindowStyle Normal -PassThru
+            $proc = Start-Process -FilePath 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -ArgumentList @('-NoExit', '-File', $serverPath) -WindowStyle Normal -PassThru
             $deadline = (Get-Date).AddSeconds(45)
             while ((Get-Date) -lt $deadline) {
                 if ([System.IO.Directory]::GetFiles('\\.\pipe\') -contains '\\.\pipe\TorusProdDmsPipe') { break }

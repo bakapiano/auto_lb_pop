@@ -25,9 +25,9 @@ public sealed class EdgePipeClient : IDisposable
                 return local;
             }
 
+            string dirExpr = ResolveRemoteDirExpr(settings.EdgePipeDir);
             string script =
-                $"$wc = New-Object System.Net.WebClient; $wc.Proxy = $null; $wc.Encoding = [System.Text.Encoding]::UTF8; "
-                + $"$wc.DownloadString('http://127.0.0.1:{settings.EdgePipePort}/health')";
+                $"$baseDir = {dirExpr}; & (Join-Path $baseDir 'Invoke-EdgePipe.ps1') -Action health -Port {settings.EdgePipePort}";
             string raw = await RunOnTunnelAsync(settings, script, 20, ct).ConfigureAwait(false);
             return ParseBridgeHealth(raw, $"PS Tunnel ({settings.AgentId})");
         }
@@ -52,18 +52,15 @@ public sealed class EdgePipeClient : IDisposable
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            string dirExpr = string.IsNullOrWhiteSpace(settings.EdgePipeDir)
-                ? "Join-Path ([Environment]::GetFolderPath('Desktop')) 'EdgePipe'"
-                : $"'{EscapeSingleQuotes(settings.EdgePipeDir)}'";
-
+            string dirExpr = ResolveRemoteDirExpr(settings.EdgePipeDir);
             string script =
                 $"$baseDir = {dirExpr}; "
                 + "$ps1 = Join-Path $baseDir 'Start-EdgePipeBridge.ps1'; "
-                + "$arg = '-NoExit -ExecutionPolicy RemoteSigned -File \"' + $ps1 + '\"'; "
-                + "Start-Process -FilePath 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -ArgumentList $arg -WindowStyle Minimized | Out-Null; "
+                + "$invoke = Join-Path $baseDir 'Invoke-EdgePipe.ps1'; "
+                + "$arg = '-NoExit -File \"' + $ps1 + '\"'; "
+                + "Start-Process -FilePath 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -ArgumentList $arg | Out-Null; "
                 + "$dl = (Get-Date).AddSeconds(12); "
-                + "while ((Get-Date) -lt $dl) { try { $wc = New-Object System.Net.WebClient; $wc.Proxy = $null; "
-                + $"Write-Output ($wc.DownloadString('http://127.0.0.1:{settings.EdgePipePort}/health')); return }} catch {{ Start-Sleep -Milliseconds 400 }} }}; "
+                + $"while ((Get-Date) -lt $dl) {{ try {{ Write-Output (& $invoke -Action health -Port {settings.EdgePipePort}); return }} catch {{ Start-Sleep -Milliseconds 400 }} }}; "
                 + "throw 'Bridge start timed out'";
 
             string raw = await RunOnTunnelAsync(settings, script, 25, ct).ConfigureAwait(false);
@@ -85,19 +82,13 @@ public sealed class EdgePipeClient : IDisposable
                 return localOutcome;
             }
 
-            string dirExpr = string.IsNullOrWhiteSpace(settings.EdgePipeDir)
-                ? "Join-Path ([Environment]::GetFolderPath('Desktop')) 'EdgePipe'"
-                : $"'{EscapeSingleQuotes(settings.EdgePipeDir)}'";
+            string dirExpr = ResolveRemoteDirExpr(settings.EdgePipeDir);
             string safeUrl = EscapeSingleQuotes(prUrl);
             string safeEmail = EscapeSingleQuotes(settings.AccountEmail);
 
             string script =
                 $"$baseDir = {dirExpr}; "
-                + "$token = (Get-Content -Raw (Join-Path $baseDir 'token.txt')).Trim(); "
-                + "$wc = New-Object System.Net.WebClient; $wc.Proxy = $null; $wc.Encoding = [System.Text.Encoding]::UTF8; "
-                + "$wc.Headers.Add('X-EdgePipe-Token', $token); $wc.Headers.Add('Content-Type', 'application/json; charset=utf-8'); "
-                + $"$body = @{{ action = 'pop_torus'; params = @{{ url = '{safeUrl}'; accountEmail = '{safeEmail}'; waitMs = 15000 }}; timeoutMs = 50000 }} | ConvertTo-Json -Depth 6 -Compress; "
-                + $"$wc.UploadString('http://127.0.0.1:{settings.EdgePipePort}/cmd', 'POST', $body)";
+                + $"& (Join-Path $baseDir 'Invoke-EdgePipe.ps1') -Action pop_torus -Url '{safeUrl}' -AccountEmail '{safeEmail}' -WaitMs 15000 -Port {settings.EdgePipePort}";
 
             string raw = await RunOnTunnelAsync(settings, script, 65, ct).ConfigureAwait(false);
             return ParsePopOutcome(raw);
@@ -330,6 +321,11 @@ public sealed class EdgePipeClient : IDisposable
 
         return new PopOutcome { Succeeded = true, Message = "已触发 PoP" };
     }
+
+    private static string ResolveRemoteDirExpr(string? dir) =>
+        string.IsNullOrWhiteSpace(dir)
+            ? "Join-Path ([Environment]::GetFolderPath('Desktop')) 'EdgePipe'"
+            : $"'{EscapeSingleQuotes(dir)}'";
 
     private static string EscapeSingleQuotes(string? input) => (input ?? string.Empty).Replace("'", "''");
 

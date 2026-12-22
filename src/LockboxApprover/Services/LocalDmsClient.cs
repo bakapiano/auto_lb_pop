@@ -105,7 +105,7 @@ public sealed class LocalDmsClient : IDmsClient, IDisposable
         var psi = new ProcessStartInfo
         {
             FileName = @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-            Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -EncodedCommand {encoded}",
+            Arguments = $"-NoProfile -NonInteractive -EncodedCommand {encoded}",
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,

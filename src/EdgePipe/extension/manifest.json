@@ -1,16 +1,16 @@
 {
   "manifest_version": 3,
   "name": "EdgePipe Local Bridge",
-  "version": "1.0.0",
-  "description": "Zero-registry local WebSocket bridge for quick navigation and UI click helpers.",
+  "version": "1.1.0",
+  "description": "Zero-registry local WebSocket bridge for quick Azure DevOps PR navigation.",
   "permissions": [
     "tabs",
-    "scripting",
-    "alarms"
+    "scripting"
   ],
   "host_permissions": [
-    "http://*/*",
-    "https://*/*"
+    "https://*.visualstudio.com/*",
+    "https://dev.azure.com/*",
+    "https://login.microsoftonline.com/*"
   ],
   "background": {
     "service_worker": "background.js"

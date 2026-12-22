@@ -19,11 +19,10 @@ auto_lb_pop/
 │       ├── parameters.example.json # Template parameter file (copy to parameters.local.json)
 │       └── deploy.ps1              # One-command Azure deployment helper
 └── src/
-    ├── EdgePipe/                   # Zero-registry Edge MV3 extension + localhost WebSocket bridge
-    │   ├── extension/              # Unpacked MV3 extension (background.js, popup, config.example.js)
-    │   ├── EdgePipeServer.cs       # Non-admin TcpListener (127.0.0.1:18765) HTTP + RFC6455 WS bridge
+    ├── EdgePipe/                   # Zero-registry Edge MV3 extension + pure PowerShell WS bridge
+    │   ├── extension/              # Unpacked MV3 extension (scoped host_permissions, no alarms)
     │   ├── Setup-EdgePipe.ps1      # Generates random token.txt and extension/config.js
-    │   ├── Start-EdgePipeBridge.ps1
+    │   ├── Start-EdgePipeBridge.ps1 # Pure PowerShell TcpListener (127.0.0.1:18765), zero Add-Type/csc
     │   ├── Start-EdgePipeBridge.cmd
     │   ├── Invoke-EdgePipe.ps1
     │   └── Pop-Pr.ps1
