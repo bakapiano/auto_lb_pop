@@ -85,6 +85,17 @@ cd "$env:USERPROFILE\Desktop\EdgePipe"
 2. Double-click `Start-EdgePipeBridge.cmd` (runs a local `127.0.0.1:18765` bridge with zero registry edits and no admin privileges).
 3. Click the EdgePipe extension icon in Edge and verify status shows **Connected** (`ON` badge).
 
+#### Recommended Edge Setting: Disable Page Preloading (Fixes Intermittent "Select a certificate" Re-Prompts)
+
+If Edge repeatedly re-prompts **Select a certificate** on `*.certauth.login.microsoftonline.com` even after you already selected your SmartCard certificate in the same browser session:
+
+- Open `edge://settings/` → search **Preload pages** (under **System and performance → Performance → General**).
+- Turn **OFF** **Preload pages for faster browsing and searching** (sets `net.network_prediction_options = 2`).
+
+**Why:** Edge's speculative preconnect (`is_preconnect: true`) opens 2 parallel TLS connections to the mTLS `certauth` endpoint at the exact same millisecond as the real `POST` request (often via different PAC proxy nodes). Because a physical SmartCard/YubiKey signs serially, concurrent `CNG: Microsoft Smart Card Key Storage Provider` calls collide and fail with `ERR_SSL_CLIENT_AUTH_SIGNATURE_FAILED (-141)`. Whenever a preconnect wins the card lock ahead of the real `POST`, Chromium's `HandleSSLClientAuthError` evicts the host from `SSLClientAuthCache` and re-prompts the certificate picker. Disabling page preloading eliminates the race so cached certificate selections remain stable across the browser session.
+
+> **Tip:** If you ever accidentally click **Cancel** on the certificate picker, Edge caches a negative choice (`No certificate detected` / `AADSTS500192`) in memory for the session; run `edge://restart` to clear it.
+
 ### 1.3 Build `PrPopAssistant.exe`
 
 Requires [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) on Windows and `az login` for Entra Storage Queue access:
