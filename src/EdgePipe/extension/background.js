@@ -7,6 +7,13 @@ let lastStatus = "Disconnected";
 let heartbeatTimer = null;
 let reconnectTimer = null;
 let lastPopTabId = null;
+let lastLoginTabId = null;
+
+function isTorusLoginTab(t) {
+  const u = ((t && (t.url || t.pendingUrl)) || "").toLowerCase();
+  return (u.includes("login.microsoftonline.com") && u.includes("_msal%2f_popup") && u.includes("prompt=select_account"))
+    || u.includes("/_public/_msalpopup");
+}
 
 function setBadge(ok) {
   chrome.action.setBadgeText({ text: ok ? "ON" : "OFF" });
@@ -427,7 +434,22 @@ async function handleCommand(action, params) {
         await new Promise(r => setTimeout(r, 700));
       }
 
-      const beforeTabs = new Set((await chrome.tabs.query({})).map(t => t.id));
+      const allBefore = await chrome.tabs.query({});
+      const beforeTabsMap = new Map(allBefore.map(t => [t.id, t.url || t.pendingUrl || ""]));
+      const staleLoginTabs = allBefore.filter(t => t.id !== tab.id && (t.id === lastLoginTabId || isTorusLoginTab(t)));
+      const reuseTab = staleLoginTabs.find(t => t.id === lastLoginTabId && t.windowId === tab.windowId)
+        || staleLoginTabs.find(t => t.windowId === tab.windowId)
+        || null;
+      if (reuseTab) {
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId: reuseTab.id },
+            world: "MAIN",
+            func: () => { window.name = "__edgepipe_torus_pop__"; }
+          });
+        } catch {}
+      }
+
       const runPopClick = async () => {
         const exec = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
@@ -497,14 +519,14 @@ async function handleCommand(action, params) {
               openRestored = true;
               if (window.open === wrappedOpen) window.open = origOpen;
             };
-            const wrappedOpen = function (url, target) {
+            const wrappedOpen = function (url) {
               const s = url ? String(url) : "";
               if (!s || /^about:blank$/i.test(s) || /login\.microsoftonline\.com|visualstudio\.com|dev\.azure\.com/i.test(s)) {
                 openIntercepted = true;
                 restoreOpen();
-                // Omit window features so Edge opens a normal tab in the same Edge window
-                // instead of a separate popup window, preserving window.opener and MSAL completion.
-                return origOpen.call(window, url, target);
+                // Use a fixed target name and omit window features so Edge reuses the same
+                // normal tab inside the current Edge window instead of spawning extra tabs/popups.
+                return origOpen.call(window, url, "__edgepipe_torus_pop__");
               }
               return origOpen.apply(window, arguments);
             };
@@ -550,20 +572,26 @@ async function handleCommand(action, params) {
       while (Date.now() <= popupDeadline) {
         const curTabs = await chrome.tabs.query({});
         const hit = curTabs.find(t => {
-          if (beforeTabs.has(t.id)) return false;
-          const u = (t.url || t.pendingUrl || "").toLowerCase();
-          return u.includes("login.microsoftonline.com");
+          const uRaw = t.url || t.pendingUrl || "";
+          const u = uRaw.toLowerCase();
+          if (!u.includes("login.microsoftonline.com")) return false;
+          if (!beforeTabsMap.has(t.id)) return true;
+          if (reuseTab && t.id === reuseTab.id && uRaw !== beforeTabsMap.get(t.id)) return true;
+          return false;
         });
         if (hit) {
+          const reusedExisting = beforeTabsMap.has(hit.id);
           loginTabId = hit.id;
           loginWindowId = hit.windowId;
           let waitExpectNotUrl;
-          if (hit.url && !hit.url.toLowerCase().includes("login.microsoftonline.com")) {
+          if (reusedExisting) {
+            waitExpectNotUrl = beforeTabsMap.get(hit.id) || undefined;
+          } else if (hit.url && !hit.url.toLowerCase().includes("login.microsoftonline.com")) {
             waitExpectNotUrl = hit.url;
           }
 
           if (hit.windowId === tab.windowId) {
-            loginTabMode = "same_window_tab";
+            loginTabMode = reusedExisting ? "reused_login_tab" : "same_window_tab";
           } else {
             let movedToSame = false;
             try {
@@ -585,6 +613,13 @@ async function handleCommand(action, params) {
               } else {
                 loginTabMode = "popup_window";
               }
+            }
+          }
+
+          lastLoginTabId = loginTabId;
+          for (const stale of staleLoginTabs) {
+            if (stale.id !== loginTabId && stale.id !== tab.id) {
+              try { await chrome.tabs.remove(stale.id); } catch {}
             }
           }
 
