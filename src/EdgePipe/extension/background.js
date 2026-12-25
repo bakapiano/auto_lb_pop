@@ -394,7 +394,7 @@ async function handleCommand(action, params) {
                   moved = true;
                   if (tNow.status !== "complete") {
                     navMode = "ado_fps_reload";
-                    await waitForTabComplete(tab.id, Number(params.loadTimeoutMs || 25000));
+                    await waitForTabComplete(tab.id, Math.min(Number(params.loadTimeoutMs || 25000), 3000));
                   } else {
                     const chk = await chrome.scripting.executeScript({
                       target: { tabId: tab.id },
@@ -484,7 +484,7 @@ async function handleCommand(action, params) {
                 }
                 const hasPrAction = buttons.some(b => {
                   const t = norm(b.innerText);
-                  return t === "approve" || t === "approved" || t === "complete" || t === "set auto-complete" || t === "cancel auto-complete" || t === "reactivate";
+                  return t === "approve" || t === "approved" || t === "complete" || t === "set auto-complete" || t === "cancel auto-complete" || t === "reactivate" || t === "publish";
                 });
                 if (hasPrAction) {
                   if (!headerReadySince) headerReadySince = Date.now();
