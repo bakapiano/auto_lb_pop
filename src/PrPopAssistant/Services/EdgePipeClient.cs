@@ -310,6 +310,17 @@ public sealed class EdgePipeClient : IDisposable
                 return new PopOutcome { Succeeded = false, Message = reason };
             }
 
+            bool skipped = (prEl.TryGetProperty("skipped", out JsonElement skEl) && skEl.ValueKind == JsonValueKind.True)
+                || (resEl.TryGetProperty("skipped", out JsonElement resSkEl) && resSkEl.ValueKind == JsonValueKind.True);
+            if (skipped)
+            {
+                return new PopOutcome
+                {
+                    Succeeded = true,
+                    Message = "⏭️ 该 PR 已完成 PoP（或无需 PoP），已跳过"
+                };
+            }
+
             bool clickedAcc = resEl.TryGetProperty("accountClick", out JsonElement acEl)
                 && acEl.ValueKind == JsonValueKind.Object
                 && acEl.TryGetProperty("clicked", out JsonElement cEl)
@@ -317,7 +328,7 @@ public sealed class EdgePipeClient : IDisposable
             return new PopOutcome
             {
                 Succeeded = true,
-                Message = clickedAcc ? "已弹出 Torus 并点选账号，请在 SAW 输入 PIN" : "已弹出 Torus 登录窗口，请在 SAW 完成验证"
+                Message = clickedAcc ? "已在当前 Edge 新标签页打开 Torus 并点选账号，请在 SAW 完成验证" : "已在当前 Edge 新标签页打开 Torus 登录页，请在 SAW 完成验证"
             };
         }
 

@@ -438,13 +438,39 @@ async function handleCommand(action, params) {
             const sleep = (ms) => new Promise(r => setTimeout(r, ms));
             const deadline = Date.now() + timeout;
             let btn = null;
+            let satisfiedSince = 0;
+            let headerReadySince = 0;
             while (Date.now() <= deadline) {
               if (expectedPrId && !location.pathname.toLowerCase().includes(`/pullrequest/${expectedPrId}`)) {
                 await sleep(200);
                 continue;
               }
-              btn = Array.from(document.querySelectorAll("button")).find(b => norm(b.innerText) === "proof of presence");
+              const buttons = Array.from(document.querySelectorAll("button"));
+              btn = buttons.find(b => norm(b.innerText) === "proof of presence");
               if (btn) break;
+
+              const bodyText = (document.body && document.body.innerText) || "";
+              const prDomReady = !expectedPrId
+                || bodyText.includes(`!${expectedPrId}`)
+                || bodyText.toLowerCase().includes(`pull request ${expectedPrId}`);
+              if (prDomReady) {
+                if (/proof of presence policy satisfied/i.test(bodyText)) {
+                  if (!satisfiedSince) satisfiedSince = Date.now();
+                  if (Date.now() - satisfiedSince >= 700) {
+                    return { ok: true, skipped: true, step: "already_popped", reason: "Proof of presence policy already satisfied" };
+                  }
+                }
+                const hasPrAction = buttons.some(b => {
+                  const t = norm(b.innerText);
+                  return t === "approve" || t === "approved" || t === "complete" || t === "set auto-complete" || t === "cancel auto-complete" || t === "reactivate";
+                });
+                if (hasPrAction) {
+                  if (!headerReadySince) headerReadySince = Date.now();
+                  if (Date.now() - headerReadySince >= 3500) {
+                    return { ok: true, skipped: true, step: "already_popped", reason: "PR loaded with no Proof of presence button (already satisfied or not required)" };
+                  }
+                }
+              }
               await sleep(250);
             }
             if (!btn) return { ok: false, step: "find_pop_button", reason: "Proof of presence button not found (maybe already verified or no PoP required)" };
@@ -463,6 +489,28 @@ async function handleCommand(action, params) {
             }
             if (!torus) return { ok: false, step: "find_torus_item", beforeExp };
 
+            const origOpen = window.open;
+            let openRestored = false;
+            let openIntercepted = false;
+            const restoreOpen = () => {
+              if (openRestored) return;
+              openRestored = true;
+              if (window.open === wrappedOpen) window.open = origOpen;
+            };
+            const wrappedOpen = function (url, target) {
+              const s = url ? String(url) : "";
+              if (!s || /^about:blank$/i.test(s) || /login\.microsoftonline\.com|visualstudio\.com|dev\.azure\.com/i.test(s)) {
+                openIntercepted = true;
+                restoreOpen();
+                // Omit window features so Edge opens a normal tab in the same Edge window
+                // instead of a separate popup window, preserving window.opener and MSAL completion.
+                return origOpen.call(window, url, target);
+              }
+              return origOpen.apply(window, arguments);
+            };
+            window.open = wrappedOpen;
+            setTimeout(restoreOpen, 4000);
+
             const inner = torus.querySelector("span, div, td") || torus;
             const r = inner.getBoundingClientRect();
             const o = { bubbles: true, cancelable: true, view: window, clientX: r.left + 10, clientY: r.top + 10, button: 0 };
@@ -470,7 +518,8 @@ async function handleCommand(action, params) {
             inner.dispatchEvent(new MouseEvent("mousedown", o));
             inner.dispatchEvent(new MouseEvent("mouseup", o));
             inner.click();
-            return { ok: true, clickedTorus: true, torusId: torus.id };
+            await sleep(50);
+            return { ok: true, clickedTorus: true, torusId: torus.id, openIntercepted };
           }
         });
         return exec && exec[0] ? exec[0].result : null;
@@ -483,6 +532,10 @@ async function handleCommand(action, params) {
         popRes = await runPopClick();
       }
       if (!popRes || !popRes.ok) return { tabId: tab.id, navMode, url: targetUrl || tab.url, popRes };
+      if (popRes.skipped) {
+        const cur = await chrome.tabs.get(tab.id);
+        return { tabId: cur.id, navMode, title: cur.title || "", url: cur.url || "", popRes, skipped: true };
+      }
 
       const defaultAcc = (self.EDGEPIPE_CONFIG && self.EDGEPIPE_CONFIG.defaultAccountEmail) || "";
       const accountEmail = (params.accountEmail === undefined || params.accountEmail === null)
@@ -491,26 +544,88 @@ async function handleCommand(action, params) {
 
       let accountClick = null;
       let loginTabId = null;
-      if (accountEmail) {
-        const popupDeadline = Date.now() + 10000;
-        while (Date.now() <= popupDeadline) {
-          const curTabs = await chrome.tabs.query({});
-          const hit = curTabs.find(t => !beforeTabs.has(t.id) && (t.url || "").includes("login.microsoftonline.com"))
-            || curTabs.find(t => (t.url || "").includes("login.microsoftonline.com"));
-          if (hit) {
-            loginTabId = hit.id;
-            await waitForTabComplete(hit.id, 10000);
-            if (hit.windowId) await chrome.windows.update(hit.windowId, { focused: true });
-            const sel = `[data-test-id="${accountEmail}"], .table[role="button"]`;
-            accountClick = await clickInTab(hit.id, sel, accountEmail, 6000);
-            break;
+      let loginWindowId = null;
+      let loginTabMode = null;
+      const popupDeadline = Date.now() + 10000;
+      while (Date.now() <= popupDeadline) {
+        const curTabs = await chrome.tabs.query({});
+        const hit = curTabs.find(t => {
+          if (beforeTabs.has(t.id)) return false;
+          const u = (t.url || t.pendingUrl || "").toLowerCase();
+          return u.includes("login.microsoftonline.com");
+        });
+        if (hit) {
+          loginTabId = hit.id;
+          loginWindowId = hit.windowId;
+          let waitExpectNotUrl;
+          if (hit.url && !hit.url.toLowerCase().includes("login.microsoftonline.com")) {
+            waitExpectNotUrl = hit.url;
           }
-          await new Promise(r => setTimeout(r, 300));
+
+          if (hit.windowId === tab.windowId) {
+            loginTabMode = "same_window_tab";
+          } else {
+            let movedToSame = false;
+            try {
+              const moved = await chrome.tabs.move(hit.id, { windowId: tab.windowId, index: -1 });
+              if (moved && moved.windowId === tab.windowId) {
+                loginWindowId = moved.windowId;
+                loginTabMode = "moved_to_same_window";
+                movedToSame = true;
+              }
+            } catch {}
+            if (!movedToSame) {
+              const authUrl = hit.url || hit.pendingUrl || "";
+              if (authUrl) {
+                const created = await chrome.tabs.create({ windowId: tab.windowId, url: authUrl, active: true });
+                loginTabId = created.id;
+                loginWindowId = created.windowId;
+                loginTabMode = "reopened_in_same_window";
+                waitExpectNotUrl = undefined;
+              } else {
+                loginTabMode = "popup_window";
+              }
+            }
+          }
+
+          try {
+            await chrome.tabs.update(loginTabId, { active: true });
+            if (loginWindowId) await chrome.windows.update(loginWindowId, { focused: true });
+          } catch {}
+
+          await waitForTabComplete(loginTabId, 10000, waitExpectNotUrl);
+
+          if (accountEmail) {
+            const sel = `[data-test-id="${accountEmail}"], .table[role="button"]`;
+            try {
+              accountClick = await clickInTab(loginTabId, sel, accountEmail, 8000);
+            } catch (e) {
+              await new Promise(r => setTimeout(r, 500));
+              try {
+                accountClick = await clickInTab(loginTabId, sel, accountEmail, 5000);
+              } catch (e2) {
+                accountClick = { clicked: false, reason: String(e2 && e2.message ? e2.message : e2) };
+              }
+            }
+          }
+          break;
         }
+        await new Promise(r => setTimeout(r, 250));
       }
 
       const updated = await chrome.tabs.get(tab.id);
-      return { tabId: updated.id, navMode, title: updated.title || "", url: updated.url || "", popRes, loginTabId, accountClick };
+      return {
+        tabId: updated.id,
+        navMode,
+        title: updated.title || "",
+        url: updated.url || "",
+        popRes,
+        loginTabId,
+        loginWindowId,
+        sameWindow: Boolean(loginWindowId && loginWindowId === tab.windowId),
+        loginTabMode,
+        accountClick
+      };
     }
     case "hover": {
       const tab = await resolveTab(params);
@@ -599,5 +714,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 chrome.runtime.onInstalled.addListener(() => connect());
 chrome.runtime.onStartup.addListener(() => connect());
+chrome.tabs.onActivated.addListener(() => { if (enabled) connect(); });
+chrome.tabs.onUpdated.addListener((_id, info) => { if (enabled && info.status === "complete") connect(); });
+chrome.windows.onFocusChanged.addListener((winId) => { if (enabled && winId !== chrome.windows.WINDOW_ID_NONE) connect(); });
 setBadge(false);
 connect();
